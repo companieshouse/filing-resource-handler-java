@@ -22,6 +22,7 @@
         <ch-test-bom.version>0.1.9</ch-test-bom.version>
         <private-api-sdk-java.version>6.0.33</private-api-sdk-java.version>
         <!--External-->
+        <pact.version>4.6.14</pact.version>
         <spring.boot.version>4.1.0</spring.boot.version>
         <testcontainers-bom.version>1.21.4</testcontainers-bom.version>
         <wiremock-standalone.version>3.13.2</wiremock-standalone.version>
@@ -31,6 +32,7 @@
         <maven-dependency-plugin.version>3.10.0</maven-dependency-plugin.version>
         <maven-failsafe-plugin.version>3.5.6</maven-failsafe-plugin.version>
         <maven-surefire-plugin.version>3.5.6</maven-surefire-plugin.version>
+        <properties-maven-plugin.version>1.2.1</properties-maven-plugin.version>
     </properties>
     <dependencyManagement>
         <dependencies>
@@ -149,6 +151,12 @@
             <version>${wiremock-standalone.version}</version>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>au.com.dius.pact.consumer</groupId>
+            <artifactId>junit5</artifactId>
+            <version>${pact.version}</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
     <build>
         <plugins>
@@ -251,6 +259,70 @@
                     </execution>
                 </executions>
             </plugin>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>properties-maven-plugin</artifactId>
+                <version>${properties-maven-plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>load-pact-properties</id>
+                        <phase>initialize</phase>
+                        <goals>
+                            <goal>read-project-properties</goal>
+                        </goals>
+                        <configuration>
+                            <files>
+                                <file>${project.basedir}/config/pact.properties</file>
+                            </files>
+                            <!-- Don't fail local builds if the file is absent -->
+                            <quiet>true</quiet>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>au.com.dius.pact.provider</groupId>
+                <artifactId>maven</artifactId>
+                <version>${pact.version}</version>
+                <configuration>
+                    <pactDirectory>${project.build.directory}/pacts</pactDirectory>
+                    <pactBrokerUrl>${pact.broker.url}</pactBrokerUrl>
+                    <projectVersion>${project.version}</projectVersion>
+                    <trimSnapshot>true</trimSnapshot>
+                    <!-- Uncomment if your broker needs auth
+                    <pactBrokerToken>${env.PACT_BROKER_TOKEN}</pactBrokerToken>
+                    -->
+                </configuration>
+            </plugin>
         </plugins>
     </build>
+    <profiles>
+        <!--
+            CI-only pact publishing.
+            Activate in the pipeline with: mvn deploy -Ppact-publish
+            The broker URL is loaded from config/pact.properties (overridable
+            with -Dpact.broker.url=... on the command line).
+        -->
+        <profile>
+            <id>pact-publish</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>au.com.dius.pact.provider</groupId>
+                        <artifactId>maven</artifactId>
+                        <version>${pact.version}</version>
+                        <executions>
+                            <execution>
+                                <id>publish-pacts</id>
+                                <phase>deploy</phase>
+                                <goals>
+                                    <goal>publish</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>
