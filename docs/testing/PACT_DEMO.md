@@ -97,12 +97,12 @@ class TransactionApiCostContractTest {
     public V4Pact patchTransactionWithEmptyCost(PactDslWithProvider builder) {
         return builder
                 .given("a transaction 987654 exists that can be patched")
-                .uponReceiving("a PATCH for a processing filing with an empty cost")
+                .uponReceiving("a PATCH for a processing filing that omits an empty cost")
                 .path("/private/transactions/987654")
                 .method("PATCH")
                 .matchQuery("force", "true", "true")
                 .headers("Content-Type", "application/merge-patch+json")
-                .body(/* filings.{submissionId} = Filing built by FilingFactory */)
+                .body(/* filings.{submissionId} = Filing WITHOUT a cost key */)
                 .willRespondWith()
                 .status(204)
                 .toPact(V4Pact.class);
@@ -135,17 +135,51 @@ pact.broker.url=http://localhost
 
 ## 5. Commands
 
-Generate the contract:
+### Live demo: the empty-`cost` bug, before and after the SDK fix
+
+The contract declares a filing with **no `cost` key**. Pact matches request
+bodies strictly, so an extra key fails the test. The SDK version is a pom
+property, so you can switch between the broken and fixed SDK on the command line
+without editing any files.
+
+**Step 1: before the fix (published SDK, `@JsonInclude(NON_NULL)`)**
+
+```bash
+mvn -Dprivate-api-sdk-java.version=6.0.33 -Dtest=TransactionApiCostContractTest test
+```
+
+Expected: **BUILD FAILURE**
+
+```text
+body - $.filings.987654-123456-789012:
+  Expected a Map with keys [company_number, date_of_creation, ...]
+  but received one with keys [company_number, cost, date_of_creation, ...]
+```
+
+Point out the extra `cost` key in the second list. `FilingFactory` sets it to
+`""` and `NON_NULL` cannot omit an empty string. That `""` is what crashes
+`Double.parseDouble` in transaction-api.
+
+**Step 2: after the fix (local SDK, `@JsonInclude(NON_EMPTY)`)**
 
 ```bash
 mvn -Dtest=TransactionApiCostContractTest test
 ```
 
-Show the empty cost in the generated pact:
+Expected: **BUILD SUCCESS**. Same production code, same test; the only change
+is one annotation in `api-sdk-java`.
+
+**Step 3: show the contract that will be handed to the provider**
 
 ```bash
-grep -A2 '"cost"' target/pacts/filing-resource-handler-transaction-api.json
+python3 -m json.tool target/pacts/filing-resource-handler-transaction-api.json | grep -n '"cost"' \
+  || echo "no cost key in the contract"
 ```
+
+> Before running this demo, check that `api-sdk-java-unversioned.jar` and
+> `private-api-sdk-java-unversioned.jar` are installed in `~/.m2`. The pom must
+> also say `<private-api-sdk-java.version>unversioned</private-api-sdk-java.version>`.
+> Do not commit that version.
 
 Start the broker and publish:
 
@@ -163,8 +197,88 @@ mvn deploy -Ppact-publish
 Deployment gate:
 
 ```bash
-mvn pact:can-i-deploy -Dpacticipant=filing-resource-handler -DlatestVersion=true
+mvn pact:can-i-deploy -Dpacticipant=filing-resource-handler -Dlatest=true
 ```
+
+---
+
+## 5b. Demoing a passing AND a failing verification
+
+`TransactionApiResourceLinksContractTest` publishes **two interactions to the same
+pact**, differing by exactly one key. The consumer build is green for both — the
+difference only appears when `transaction-api` replays them.
+
+| Interaction | Resource body | Provider result |
+|---|---|---|
+| `...includes the links object` | `{"kind":"...","links":{"resource":"..."}}` | **204 — PASS** |
+| `...omits the links object` | `{"kind":"..."}` | **500 — FAIL** |
+
+Why the second one breaks: the provider's `jsonHasPayableResource(..)` calls
+`resource.getLinks().containsKey("costs")`. With no `links` key, `getLinks()`
+returns `null`, the NPE is mapped to a 500, and the contract expects 204.
+
+Generate and publish both:
+
+```bash
+mvn -Dtest=TransactionApiResourceLinksContractTest test
+mvn pact:publish -Dpact.broker.url=http://localhost -Dpact.projectVersion=1.1.0-demo
+```
+
+Show the one-key difference:
+
+```bash
+python3 -c "
+import json
+d=json.load(open('target/pacts/filing-resource-handler-resources-transaction-api.json'))
+for i in d['interactions']:
+    print(i['description'])
+    print('   ', json.dumps(i['request']['body']['content']))
+"
+```
+
+### Provider side (`transaction-api` repo)
+
+Pact folders map to the published consumers like this:
+
+| Folder | Consumer pact | Expected |
+|---|---|---|
+| `src/test/resources/pacts2` | `filing-resource-handler-java` (GET) | passes |
+| `src/test/resources/pacts` | `filing-resource-handler` (filings PATCH, has `links`) | passes |
+| `src/test/resources/pacts-broken` | `filing-resource-handler-resources` | 1 pass, 1 fail |
+
+Drop the generated file in and run the provider test — a single run shows both
+outcomes side by side:
+
+```bash
+cp target/pacts/filing-resource-handler-resources-transaction-api.json \
+   ../transaction-api/src/test/resources/pacts-broken/
+
+cd ../transaction-api
+mvn -Dtest=BrokenControllerProviderPactTest test
+```
+
+Both provider tests reuse the same `@State("a transaction 987654 exists that can
+be patched")`, so no extra state setup is needed. That matters: the state is
+identical for both interactions, which proves the pass/fail hinges on the
+**contract body**, not on provider state or datastore fixtures.
+
+### Showing the deployment gate flip
+
+Before any verification is published:
+
+```bash
+mvn pact:can-i-deploy -Dpacticipant=filing-resource-handler-resources -Dlatest=true
+# Computer says no \_(ツ)_/
+# There is no verified pact between ...
+```
+
+After the provider publishes a successful verification, the same command returns
+`All required verification results are published and successful` and the build
+passes. This is the gate that stops a breaking consumer change reaching
+production.
+
+> Note the flag is `-Dlatest=true`. `-DlatestVersion=true` is rejected with
+> *"The can-i-deploy task requires -DpacticipantVersion=... or -Dlatest=true"*.
 
 ---
 

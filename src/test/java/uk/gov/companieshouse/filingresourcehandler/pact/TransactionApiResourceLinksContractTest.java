@@ -22,24 +22,25 @@ import uk.gov.companieshouse.api.model.transaction.Resource;
 import uk.gov.companieshouse.api.model.transaction.Transaction;
 
 /**
- * Contract for the PATCH the consumer sends when a transaction resource is written back without a {@code links} object — only
- * {@code kind} is present on the resource.
+ * Two contracts for the same PATCH endpoint, differing only in whether the transaction resource carries a {@code links}
+ * object. Together they demonstrate a passing and a failing provider verification from a single pact file.
  *
- * <p><strong>This is a provider-breaking demonstration.</strong> The expected request body is not hand-written: it is
- * serialised from the real {@link Transaction} and {@link Resource} classes in {@code api-sdk-java}, via
- * {@link #patchRequestBody()}, which is used both to build the contract and to drive the call. The consumer test therefore
- * always passes — whatever the SDK produces <em>is</em> the contract.
+ * <ul>
+ *   <li><strong>WORKING</strong> — "a PATCH with a resource that includes the links object". The provider's
+ *       {@code jsonHasPayableResource(..)} finds a links map, so {@code getLinks().containsKey("costs")} is safe and the
+ *       controller returns 204. Verification passes.</li>
+ *   <li><strong>BROKEN</strong> — "a PATCH with a resource that omits the links object". {@code getLinks()} returns
+ *       {@code null}, the provider throws {@link NullPointerException}, which is mapped to 500. The contract expects 204, so
+ *       verification fails.</li>
+ * </ul>
  *
- * <p>The consequence is that the published contract tracks the SDK model. Because the current SDK omits {@code links}, the
- * generated pact asks {@code transaction-api} to accept:
+ * <p>Neither body is hand-written: both are serialised from the real {@link Transaction} and {@link Resource} classes in
+ * {@code api-sdk-java} via {@link #patchRequestBody(boolean)}, which builds the contract and drives the call. The consumer
+ * side therefore always passes — whatever the SDK produces <em>is</em> the contract — and the difference surfaces only when
+ * {@code transaction-api} replays the interactions.
  *
- * <pre>
- *   {"resources":{"87qwerty":{"kind":"transaction#accounts"}}}
- * </pre>
- *
- * <p>When the provider replays that interaction against its real controller and it cannot handle a resource with no
- * {@code links}, <em>provider verification</em> fails. That is the point: a change to {@code Transaction} in
- * {@code api-sdk-java} surfaces as a broken contract on the provider side, not as a red test here.
+ * <p>That is the point of the demo: a change to {@code Transaction} in {@code api-sdk-java} shows up as a broken contract on
+ * the provider, not as a red test here.
  */
 @ExtendWith(PactConsumerTestExt.class)
 @PactTestFor(providerName = TransactionApiResourceLinksContractTest.PROVIDER)
@@ -51,6 +52,7 @@ class TransactionApiResourceLinksContractTest {
     private static final String PATCH_PATH = "/private/transactions/987654";
     private static final String RESOURCE_ID = "87qwerty";
     private static final String KIND = "transaction#accounts";
+    private static final String RESOURCE_LINK = "/transactions/987654/accounts/87qwerty";
     private static final String MERGE_PATCH_JSON = "application/merge-patch+json";
 
     /** Mirrors the mapper inside {@link Transaction}, so the contract reflects real SDK serialisation. */
@@ -60,17 +62,57 @@ class TransactionApiResourceLinksContractTest {
     /**
      * Builds the PATCH body straight from the SDK model. Whatever these classes serialise to becomes the contract, so an
      * api-sdk-java change flows through to the published pact and on to the provider.
+     *
+     * @param withLinks when {@code true} the resource carries a {@code links} object; when {@code false} {@code links} is left
+     *                  unset and the SDK omits the key entirely
      */
-    private static String patchRequestBody() throws JsonProcessingException {
+    private static String patchRequestBody(boolean withLinks) throws JsonProcessingException {
         Resource resource = new Resource();
         resource.setKind(KIND);
-        // links is deliberately left unset - the SDK omits it entirely
+        if (withLinks) {
+            resource.setLinks(Map.of("resource", RESOURCE_LINK));
+        }
+        // when withLinks is false, links stays null and the SDK omits it entirely
 
         Transaction transaction = new Transaction();
         transaction.setResources(Map.of(RESOURCE_ID, resource));
 
         return OBJECT_MAPPER.writeValueAsString(transaction);
     }
+
+    // ------------------------------------------------------------------
+    // WORKING scenario - resource includes links, provider returns 204
+    // ------------------------------------------------------------------
+
+    @Pact(consumer = CONSUMER, provider = PROVIDER)
+    public V4Pact patchResourceWithLinks(PactDslWithProvider builder) throws JsonProcessingException {
+        return builder
+                .given("a transaction 987654 exists that can be patched")
+                .uponReceiving("a PATCH with a resource that includes the links object")
+                .path(PATCH_PATH)
+                .method("PATCH")
+                .matchQuery("force", "true", "true")
+                .headers("Content-Type", MERGE_PATCH_JSON)
+                .body(patchRequestBody(true), MERGE_PATCH_JSON)
+                .willRespondWith()
+                .status(204)
+                .toPact(V4Pact.class);
+    }
+
+    @Test
+    @PactTestFor(pactMethod = "patchResourceWithLinks")
+    void consumerSendsResourceWithLinks(MockServer mockServer) throws Exception {
+        String requestBody = patchRequestBody(true);
+
+        HttpResponse<String> response = sendPatch(mockServer, requestBody);
+
+        assertThat(response.statusCode()).isEqualTo(204);
+        assertThat(requestBody).contains("\"links\"");
+    }
+
+    // ------------------------------------------------------------------
+    // BROKEN scenario - resource omits links, provider NPEs and returns 500
+    // ------------------------------------------------------------------
 
     @Pact(consumer = CONSUMER, provider = PROVIDER)
     public V4Pact patchResourceWithoutLinks(PactDslWithProvider builder) throws JsonProcessingException {
@@ -83,7 +125,7 @@ class TransactionApiResourceLinksContractTest {
                 .headers("Content-Type", MERGE_PATCH_JSON)
                 // exact body, generated from the SDK model - no matchers, so the provider
                 // must cope with precisely this shape when the interaction is replayed
-                .body(patchRequestBody(), MERGE_PATCH_JSON)
+                .body(patchRequestBody(false), MERGE_PATCH_JSON)
                 .willRespondWith()
                 .status(204)
                 .toPact(V4Pact.class);
@@ -93,13 +135,14 @@ class TransactionApiResourceLinksContractTest {
     @PactTestFor(pactMethod = "patchResourceWithoutLinks")
     void consumerSendsResourceWithoutLinks(MockServer mockServer) throws Exception {
         // given - the same SDK-generated body that the contract was built from
-        String requestBody = patchRequestBody();
+        String requestBody = patchRequestBody(false);
 
         // when
         HttpResponse<String> response = sendPatch(mockServer, requestBody);
 
         // then - consumer side stays green; the contract simply records what the SDK emits
         assertThat(response.statusCode()).isEqualTo(204);
+        assertThat(requestBody).doesNotContain("\"links\"");
     }
 
     private HttpResponse<String> sendPatch(MockServer mockServer, String body) throws Exception {

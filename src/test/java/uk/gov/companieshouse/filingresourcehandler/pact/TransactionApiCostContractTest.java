@@ -38,15 +38,20 @@ class TransactionApiCostContractTest {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /**
-     * The interaction captures the consumer's CURRENT behaviour: a PATCH whose filing body contains an empty {@code cost}. When
-     * this pact is verified against the real transaction-api provider, {@code Double.parseDouble("")} will fail — that is the
-     * defect this contract surfaces.
+     * Regression guard for the empty-{@code cost} defect.
+     *
+     * <p>Previously the consumer sent {@code "cost": ""}, which made {@code Double.parseDouble("")} throw inside
+     * transaction-api's {@code isFilingRefundable(..)}. The guard in {@link FilingFactory} now leaves {@code cost} unset, and
+     * the SDK's {@code @JsonInclude} drops it, so the key is absent from the wire entirely.
+     *
+     * <p>The contract below therefore declares a filing with <strong>no {@code cost} key</strong>. Pact matches request bodies
+     * strictly, so if the defect is ever reintroduced the extra key fails this test immediately.
      */
     @Pact(consumer = CONSUMER, provider = PROVIDER)
     public V4Pact patchTransactionWithEmptyCost(PactDslWithProvider builder) {
         return builder
                 .given("a transaction 987654 exists that can be patched")
-                .uponReceiving("a PATCH for a processing filing with an empty cost")
+                .uponReceiving("a PATCH for a processing filing that omits an empty cost")
                 .path(PATCH_PATH)
                 .method("PATCH")
                 .matchQuery("force", "true", "true")
@@ -63,7 +68,7 @@ class TransactionApiCostContractTest {
                                 filing.stringType("description_identifier", "");
                                 filing.object("description_values", values -> {
                                 });
-                                filing.stringType("cost", "");
+                                // NOTE: no "cost" key - the fix means it is never sent
                                 filing.object("links", links ->
                                         links.stringType("resource", RESOURCE_LINK));
                                 // Fields the SDK Filing always serialises as null.
@@ -103,12 +108,12 @@ class TransactionApiCostContractTest {
 
         HttpResponse<String> response = sendPatch(mockServer, requestBody);
 
-        // then — the mock provider accepted the request (contract shape matched)...
+        // then — the mock provider accepted the request, so the shape matches the contract
         assertThat(response.statusCode()).isEqualTo(204);
 
-        // ...and the nested filing demonstrably carries an empty cost, which
-        // transaction-api's Double.parseDouble("") cannot handle. THIS is the bug.
-        assertThat(requestBody).contains("\"cost\":\"\"");
+        // ...and the empty cost never reaches the wire, so transaction-api's
+        // Double.parseDouble(..) in isFilingRefundable(..) cannot blow up.
+        assertThat(requestBody).doesNotContain("\"cost\"");
     }
 
     private HttpResponse<String> sendPatch(MockServer mockServer, String body)
